@@ -7,12 +7,12 @@ from django.test.utils import override_settings
 from rest_framework.exceptions import ValidationError
 
 from ansible_base.activitystream.models import Entry
-from ansible_base.rbac.caching import compute_team_member_roles, recompute_role_evaluations
+from ansible_base.rbac.caching import compute_team_member_roles, recompute_all_role_evaluations
 from ansible_base.rbac.models import ObjectRole, RoleDefinition, RoleEvaluation, RoleTeamAssignment, RoleUserAssignment
 from ansible_base.rbac.permission_registry import permission_registry
 from ansible_base.rbac.pipeline import _audit_log_created, bulk_give_permissions, bulk_remove_permissions
 from ansible_base.rbac.triggers import dab_post_migrate, defer_rbac_computations, post_migration_rbac_setup
-from test_app.models import Inventory, Organization, User
+from test_app.models import Inventory, Organization, Team, User
 
 
 @pytest.mark.django_db
@@ -609,7 +609,7 @@ class TestBulkGivePermissions:
         """recompute=False writes assignments without the per-call recomputation pass.
 
         Callers batching assignments across many calls (e.g. migrations) run
-        compute_team_member_roles and recompute_role_evaluations once at the
+        compute_team_member_roles and recompute_all_role_evaluations once at the
         end instead; until then evaluation data is stale for the new rows.
         """
         with patch('ansible_base.rbac.pipeline._recompute_after_give') as mock_recompute:
@@ -619,31 +619,67 @@ class TestBulkGivePermissions:
         assert not rando.has_obj_perm(organization, 'view')
 
         compute_team_member_roles()
-        recompute_role_evaluations([assignment.object_role for assignment in assignments])
+        recompute_all_role_evaluations()
         assert rando.has_obj_perm(organization, 'view')
 
-    def test_recompute_false_accumulates_team_ancestor_roles(self, organization, team, inv_rd):
-        """Deferred team assignments retain the ancestor roles they must rebuild."""
-        user = User.objects.create(username='deferred-team-user')
-        member_rd = RoleDefinition.objects.managed.team_member
-        member_rd.give_permission(user, team)
+    def test_recompute_false_skips_target_discovery(self, organization, team, inv_rd, member_rd, rando):
+        """Deferred team grants skip graph discovery; the full rebuild updates existing ancestors."""
+        member_rd.give_permission(rando, team)
         inventory = Inventory.objects.create(name='deferred-team-inv', organization=organization)
-        affected_role_ids = set()
 
-        assignments = bulk_give_permissions(
-            team_permissions=[(inv_rd, team, inventory)],
-            recompute=False,
-            affected_role_ids=affected_role_ids,
-        )
-        direct_role_ids = {assignment.object_role_id for assignment in assignments}
-        member_role_id = ObjectRole.objects.get(role_definition=member_rd, object_id=team.pk).pk
+        with (
+            patch('ansible_base.rbac.pipeline._collect_recompute_team_ids', side_effect=AssertionError('team discovery must be skipped')),
+            patch.object(ObjectRole, 'descendent_roles', side_effect=AssertionError('descendant discovery must be skipped')),
+            patch('ansible_base.rbac.pipeline.bulk_ancestor_roles', side_effect=AssertionError('ancestor discovery must be skipped')),
+            patch('ansible_base.rbac.pipeline.compute_team_member_roles', side_effect=AssertionError('team recomputation must be skipped')),
+            patch('ansible_base.rbac.pipeline.recompute_role_evaluations', side_effect=AssertionError('evaluation recomputation must be skipped')),
+        ):
+            assignments = bulk_give_permissions(team_permissions=[(inv_rd, team, inventory)], recompute=False)
 
-        assert member_role_id in affected_role_ids
-        assert affected_role_ids != direct_role_ids
+        assert len(assignments) == 1
+        assert not rando.has_obj_perm(inventory, 'change')
 
         compute_team_member_roles()
-        recompute_role_evaluations(ObjectRole.objects.filter(pk__in=affected_role_ids))
-        assert user.has_obj_perm(inventory, 'change')
+        recompute_all_role_evaluations()
+        assert rando.has_obj_perm(inventory, 'change')
+
+    @pytest.mark.parametrize('membership_first', [True, False])
+    @pytest.mark.parametrize('nested_team', [True, False])
+    def test_deferred_resources_then_multiple_assignment_batches(self, organization, rando, org_inv_rd, inv_rd, member_rd, membership_first, nested_team):
+        """Resource deferral and explicit assignment batching compose in either assignment order."""
+        existing_user = User.objects.create(username='existing-org-admin')
+        org_inv_rd.give_permission(existing_user, organization)
+        if nested_team:
+            parent_team = Team.objects.create(name='existing-parent-team', organization=organization)
+            member_rd.give_permission(rando, parent_team)
+
+        with defer_rbac_computations():
+            team = Team.objects.create(name='imported-team', organization=organization)
+            inventories = [Inventory.objects.create(name=f'imported-inventory-{i}', organization=organization) for i in range(4)]
+            unassigned = Inventory.objects.create(name='unassigned', organization=organization)
+
+        # The resource context must flush permissions inherited from existing roles.
+        assert all(existing_user.has_obj_perm(inv, 'change') for inv in [*inventories, unassigned])
+
+        batches = [{'team_permissions': [(inv_rd, team, inv) for inv in inventories[start : start + 2]]} for start in (0, 2)]
+        membership_batch = {'team_permissions': [(member_rd, parent_team, team)]} if nested_team else {'user_permissions': [(member_rd, rando, team)]}
+        batches.insert(0 if membership_first else len(batches), membership_batch)
+        assignments = []
+        for batch in batches:
+            assignments.extend(bulk_give_permissions(**batch, recompute=False))
+
+        assert len(assignments) == 5
+        # Assignment rows exist, but no batch has populated its evaluations yet.
+        assert not RoleEvaluation.objects.filter(role_id__in=[assignment.object_role_id for assignment in assignments]).exists()
+
+        compute_team_member_roles()
+        recompute_all_role_evaluations()
+
+        assert rando.has_obj_perm(team, 'member')
+        assert all(rando.has_obj_perm(inv, 'change') for inv in inventories)
+        assert not rando.has_obj_perm(unassigned, 'view')
+        assert set(Inventory.access_qs(rando, 'change')) == set(inventories)
+        assert all(existing_user.has_obj_perm(inv, 'change') for inv in [*inventories, unassigned])
 
     def test_return_no_cross_product(self, organization, inv_rd):
         """Return value must contain only the requested assignments, not cross-product extras."""

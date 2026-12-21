@@ -5,7 +5,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from rest_framework.exceptions import ValidationError
 
-from ansible_base.rbac.caching import compute_team_member_roles, recompute_role_evaluations
+from ansible_base.rbac.caching import compute_team_member_roles, recompute_all_role_evaluations
 from ansible_base.rbac.models import RoleUserAssignment
 from ansible_base.rbac.pipeline import bulk_give_permissions, bulk_remove_permissions
 from ansible_base.rbac.triggers import dab_rbac_assignments_created, dab_rbac_assignments_pre_delete
@@ -183,11 +183,11 @@ class TestBulkAssignmentCreatedSignal:
 
         dab_rbac_assignments_created.connect(handler, dispatch_uid='test-deferred-created-ordering')
         try:
-            assignments = bulk_give_permissions(user_permissions=[(inv_rd, rando, inventory)], recompute=False)
+            bulk_give_permissions(user_permissions=[(inv_rd, rando, inventory)], recompute=False)
             assert seen['has_perm'] is False
 
             compute_team_member_roles()
-            recompute_role_evaluations([assignment.object_role for assignment in assignments])
+            recompute_all_role_evaluations()
             assert rando.has_obj_perm(inventory, 'change_inventory')
         finally:
             dab_rbac_assignments_created.disconnect(handler, dispatch_uid='test-deferred-created-ordering')
