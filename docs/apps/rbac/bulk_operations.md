@@ -73,7 +73,7 @@ Use this function when assigning permissions across multiple role definitions,
 users, teams, and objects. It replaces looping over `give_permission` calls.
 
 ```python
-from ansible_base.rbac.bulk import bulk_give_permissions
+from ansible_base.rbac.pipeline import bulk_give_permissions
 
 bulk_give_permissions(
     user_permissions=[
@@ -122,7 +122,7 @@ already exist and `inv_admin_rd` grants `view_inventory` and `change_inventory`:
 ```python
 from django.db import transaction
 
-from ansible_base.rbac.bulk import bulk_give_permissions
+from ansible_base.rbac.pipeline import bulk_give_permissions
 from ansible_base.rbac.caching import compute_team_member_roles, recompute_all_role_evaluations
 from ansible_base.rbac.models import RoleDefinition
 from ansible_base.rbac.triggers import defer_rbac_computations
@@ -162,7 +162,7 @@ with transaction.atomic():
 Same API shape as `bulk_give_permissions`, but for removal:
 
 ```python
-from ansible_base.rbac.bulk import bulk_remove_permissions
+from ansible_base.rbac.pipeline import bulk_remove_permissions
 
 bulk_remove_permissions(
     user_permissions=[
